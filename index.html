@@ -1,0 +1,632 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>World Solar — Live</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { background: #ccc7bc; overflow: hidden; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; color: #1e293b; }
+canvas { display: block; cursor: grab; }
+canvas:active { cursor: grabbing; }
+
+#hud { position: fixed; inset: 0; pointer-events: none; }
+
+#total-box {
+  position: absolute; top: 36px; left: 50%; transform: translateX(-50%);
+  text-align: center; background: rgba(204,199,188,0.82);
+  backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px);
+  border-radius: 10px; padding: 10px 20px 12px;
+  max-width: min(92vw, 540px); width: max-content;
+}
+#total-num { font-size: clamp(18px,2.5vw,28px); font-weight: 700; font-variant-numeric: tabular-nums; letter-spacing: -0.5px; color: #0f172a; }
+#total-label { margin-top: 5px; font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; color: #334155; }
+#total-sub { margin-top: 3px; font-size: 11px; letter-spacing: 0.05em; color: #475569; }
+#total-sources { margin-top: 8px; padding-top: 7px; border-top: 1px solid rgba(0,0,0,0.1); font-size: 10px; color: #64748b; line-height: 1.7; }
+#total-sources a { color: #334155; text-decoration: none; }
+#total-sources a:hover { text-decoration: underline; }
+
+#since-box { position: absolute; bottom: 52px; left: 50%; transform: translateX(-50%); text-align: center; white-space: nowrap; }
+#since-num { font-size: clamp(56px,9vw,112px); font-weight: 800; font-variant-numeric: tabular-nums; letter-spacing: -3px; line-height: 1; color: #ea580c; text-shadow: 0 0 40px rgba(234,88,12,0.2); }
+#since-label { margin-top: 10px; font-size: 13px; letter-spacing: 0.04em; color: #64748b; }
+
+#hint { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); font-size: 11px; color: #94a3b8; letter-spacing: 0.06em; pointer-events: none; transition: opacity 1s; }
+
+#follow-btn { position: fixed; bottom: 24px; right: 24px; padding: 8px 16px; background: #ea580c; color: #fff; border: none; border-radius: 6px; font-size: 13px; font-weight: 600; letter-spacing: 0.03em; cursor: pointer; opacity: 0; pointer-events: none; transition: opacity 0.3s; }
+#follow-btn.visible { opacity: 1; pointer-events: auto; }
+
+#zoom-btns { position: fixed; bottom: 24px; left: 24px; display: flex; gap: 6px; }
+#zoom-btns button { width: 36px; height: 36px; background: rgba(30,58,92,0.75); color: #cbd5e1; border: none; border-radius: 6px; font-size: 20px; line-height: 1; cursor: pointer; }
+#zoom-btns button:hover { background: rgba(30,58,92,0.95); }
+
+#lod-label { position: fixed; bottom: 68px; left: 24px; font-size: 10px; color: #94a3b8; letter-spacing: 0.05em; pointer-events: none; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+
+<div id="hud">
+  <div id="total-box">
+    <div id="total-num">—</div>
+    <div id="total-label">solar panels installed worldwide</div>
+    <div id="total-sub">~60 new per second &nbsp;·&nbsp; ~2.8 TW total capacity</div>
+    <div id="total-sources">
+      Base Jan 1 2026: <a href="https://www.iea.org/reports/renewables-2024" target="_blank">IEA</a> / <a href="https://www.irena.org/Publications/2025/Mar/Renewable-capacity-statistics-2025" target="_blank">IRENA</a> — ~8 B panels &nbsp;·&nbsp;
+      Rate: <a href="https://about.bnef.com/" target="_blank">BloombergNEF</a> — ~750 GW/yr ÷ 400 W ≈ 60/sec
+    </div>
+  </div>
+  <div id="since-box">
+    <div id="since-num">0</div>
+    <div id="since-label">panels installed since you opened this page</div>
+  </div>
+</div>
+
+<div id="hint">scroll to pan &nbsp;·&nbsp; pinch or +/− to zoom</div>
+<div id="lod-label"></div>
+<button id="follow-btn" onclick="startFollow()">▶ follow live</button>
+<div id="zoom-btns">
+  <button onclick="adjustZoom(1.25)" title="zoom in">+</button>
+  <button onclick="adjustZoom(0.8)"  title="zoom out">−</button>
+  <button onclick="zoomAll()"        title="see all history" style="font-size:14px">⊞</button>
+</div>
+
+<script>
+// ─── Panel data ────────────────────────────────────────────────────────────────
+const PANELS_AT_JAN1_2026 = 8_000_000_000;
+const PANELS_PER_SEC      = 60;
+const JAN1_2026_MS        = Date.UTC(2026, 0, 1);
+
+// ─── Geometry constants ───────────────────────────────────────────────────────
+// Level 0 — individual panel
+const PW = 10, PH = 17;        // panel size (world-px)
+const GX = 2,  GY = 2;        // inter-panel gap
+const CW = PW + GX;            // cell width  = 12
+const CH = PH + GY;            // cell height = 19
+
+// Level 1 — PLOT: 30 columns × 20 rows = 600 panels (~10 s at 60/s to fill)
+const PLOT_COLS       = 30;
+const PLOT_ROWS       = 20;
+const PANELS_PER_PLOT = PLOT_COLS * PLOT_ROWS;   // 600
+const PLOT_W          = PLOT_COLS * CW;           // 360
+const PLOT_H          = PLOT_ROWS * CH;           // 380
+const PLOT_GAP        = 40;
+const PLOT_CELL_W     = PLOT_W + PLOT_GAP;        // 400
+const PLOT_CELL_H     = PLOT_H + PLOT_GAP;        // 420
+
+// Level 2 — PARK: 10×10 plots = 100 plots = 60 000 panels
+const PARK_PLOTS_X    = 10;
+const PARK_PLOTS_Y    = 10;
+const PLOTS_PER_PARK  = PARK_PLOTS_X * PARK_PLOTS_Y;      // 100
+const PANELS_PER_PARK = PANELS_PER_PLOT * PLOTS_PER_PARK;  // 60 000
+const PARK_W          = PARK_PLOTS_X * PLOT_CELL_W;        // 4 000
+const PARK_H          = PARK_PLOTS_Y * PLOT_CELL_H;        // 4 200
+const PARK_GAP        = 400;
+const PARK_CELL_W     = PARK_W + PARK_GAP;                 // 4 400
+const PARK_CELL_H     = PARK_H + PARK_GAP;                 // 4 600
+
+// Level 3 — WORLD: 600 × 333 parks ≈ 12 B panels capacity, aspect ratio 1.72:1
+const WORLD_PARKS_X   = 600;
+const WORLD_PARKS_Y   = 333;
+const WORLD_W         = WORLD_PARKS_X * PARK_CELL_W;  // 2 640 000
+const WORLD_H         = WORLD_PARKS_Y * PARK_CELL_H;  // 1 531 800
+
+// ─── LOD thresholds (panel-pixels = PW * zoom) ───────────────────────────────
+// panelPx < 0.05  → solid block (whole filled region as a few rects)
+// 0.05 ≤ panelPx < 0.5 → park rectangles
+// 0.5  ≤ panelPx < 4   → plot rectangles
+// panelPx ≥ 4          → individual panels + flip animation
+const LOD_BLOCK = 0.05;
+const LOD_PARK  = 0.5;
+const LOD_PLOT  = 4;
+
+// ─── Colours ──────────────────────────────────────────────────────────────────
+const COL_BG    = '#ccc7bc';
+const COL_PANEL = '#1e3a5c';
+const COL_EDGE  = 'rgba(120,170,220,0.25)';
+
+// ─── Canvas & camera ──────────────────────────────────────────────────────────
+const canvas = document.getElementById('c');
+const ctx    = canvas.getContext('2d');
+let W = 0, H = 0;
+
+// closeFitZoom: show one plot width across ~92% of screen (default close-up view)
+function closeFitZoom() { return (W * 0.92) / PLOT_W; }
+// worldFitZoom: show entire world history
+function worldFitZoom() { return Math.min((W * 0.92) / WORLD_W, (H * 0.92) / WORLD_H); }
+
+let camX = 0, camY = 0;
+let zoom = 1, targetZoom = 1;
+let followCam = true;
+
+function resize() {
+  W = canvas.width  = window.innerWidth;
+  H = canvas.height = window.innerHeight;
+  if (followCam) zoom = targetZoom = closeFitZoom();
+}
+resize();
+window.addEventListener('resize', resize);
+
+// ─── Coordinate helpers ───────────────────────────────────────────────────────
+function toScreen(wx, wy) {
+  return [(wx - camX) * zoom + W * 0.5, (wy - camY) * zoom + H * 0.5];
+}
+
+// Top-left world position of a park
+function parkWorld(parkIdx) {
+  return {
+    wx: (parkIdx % WORLD_PARKS_X) * PARK_CELL_W,
+    wy: Math.floor(parkIdx / WORLD_PARKS_X) * PARK_CELL_H,
+  };
+}
+
+// Top-left world position of a plot
+function plotWorld(plotIdx) {
+  const parkIdx  = Math.floor(plotIdx / PLOTS_PER_PARK);
+  const inPark   = plotIdx % PLOTS_PER_PARK;
+  const { wx, wy } = parkWorld(parkIdx);
+  return {
+    wx: wx + (inPark % PARK_PLOTS_X) * PLOT_CELL_W,
+    wy: wy + Math.floor(inPark / PARK_PLOTS_X) * PLOT_CELL_H,
+  };
+}
+
+// World position of a panel's top-left corner
+function panelWorld(idx) {
+  const plotIdx = Math.floor(idx / PANELS_PER_PLOT);
+  const inPlot  = idx % PANELS_PER_PLOT;
+  const { wx, wy } = plotWorld(plotIdx);
+  return {
+    wx: wx + (inPlot % PLOT_COLS) * CW,
+    wy: wy + Math.floor(inPlot / PLOT_COLS) * CH,
+  };
+}
+
+// ─── Flash buffer ─────────────────────────────────────────────────────────────
+const FLASH_MS  = 4000;
+const flashBuf  = [];   // [{idx, birth}], kept sorted by birth
+let prevTotalFloor = 0;
+
+// ─── Input handling ───────────────────────────────────────────────────────────
+window.addEventListener('wheel', e => {
+  e.preventDefault();
+  camX += e.deltaX / zoom;
+  camY += e.deltaY / zoom;
+  stopFollow();
+  showHint();
+}, { passive: false });
+
+function adjustZoom(factor) {
+  targetZoom = Math.max(1e-7, Math.min(20, targetZoom * factor));
+  stopFollow();
+  showHint();
+}
+
+function zoomAll() {
+  targetZoom = worldFitZoom();
+  camX = WORLD_W / 2;
+  camY = WORLD_H / 2;
+  stopFollow();
+}
+
+window.addEventListener('keydown', e => {
+  if (e.key === '+' || e.key === '=') adjustZoom(1.25);
+  if (e.key === '-')                  adjustZoom(0.8);
+});
+
+let drag = null;
+canvas.addEventListener('mousedown', e => {
+  drag = { sx: e.clientX, sy: e.clientY, cx: camX, cy: camY };
+  stopFollow();
+});
+window.addEventListener('mousemove', e => {
+  if (!drag) return;
+  camX = drag.cx - (e.clientX - drag.sx) / zoom;
+  camY = drag.cy - (e.clientY - drag.sy) / zoom;
+});
+window.addEventListener('mouseup', () => { drag = null; });
+
+let lastPinch = null;
+canvas.addEventListener('touchstart', e => {
+  if (e.touches.length === 2) lastPinch = pinchDist(e);
+}, { passive: true });
+canvas.addEventListener('touchmove', e => {
+  if (e.touches.length !== 2) return;
+  const d = pinchDist(e);
+  if (lastPinch) {
+    targetZoom = Math.max(1e-7, Math.min(20, targetZoom * d / lastPinch));
+    stopFollow();
+  }
+  lastPinch = d;
+}, { passive: true });
+canvas.addEventListener('touchend', () => { lastPinch = null; });
+function pinchDist(e) {
+  return Math.hypot(
+    e.touches[0].clientX - e.touches[1].clientX,
+    e.touches[0].clientY - e.touches[1].clientY
+  );
+}
+
+function startFollow() {
+  followCam = true;
+  document.getElementById('follow-btn').classList.remove('visible');
+}
+function stopFollow() {
+  followCam = false;
+  document.getElementById('follow-btn').classList.add('visible');
+}
+
+let hintTimer = null;
+function showHint() {
+  document.getElementById('hint').style.opacity = '1';
+  clearTimeout(hintTimer);
+  hintTimer = setTimeout(() => { document.getElementById('hint').style.opacity = '0'; }, 3000);
+}
+
+// ─── Helpers ──────────────────────────────────────────────────────────────────
+function easeInOut(t) {
+  return t < 0.5 ? 2*t*t : 1 - Math.pow(-2*t + 2, 2) / 2;
+}
+function now_panels() {
+  return PANELS_AT_JAN1_2026 + PANELS_PER_SEC * (Date.now() - JAN1_2026_MS) / 1000;
+}
+
+// ─── Init ─────────────────────────────────────────────────────────────────────
+{
+  const total = now_panels();
+  const frontierPlotIdx = Math.floor(total / PANELS_PER_PLOT);
+  const pw = plotWorld(frontierPlotIdx);
+  const fp = panelWorld(Math.floor(total));
+  camX = pw.wx + PLOT_W / 2;
+  camY = fp.wy;
+  zoom = targetZoom = closeFitZoom();
+  prevTotalFloor = Math.floor(total);
+}
+
+// ─── DOM refs ─────────────────────────────────────────────────────────────────
+const elTotal    = document.getElementById('total-num');
+const elSince    = document.getElementById('since-num');
+const elLodLabel = document.getElementById('lod-label');
+
+// ─── Main loop ────────────────────────────────────────────────────────────────
+const PAGE_OPEN = performance.now();
+let lastT = PAGE_OPEN;
+
+function frame(t) {
+  requestAnimationFrame(frame);
+  const dt = Math.min((t - lastT) / 1000, 0.1);
+  lastT = t;
+
+  // Smooth zoom
+  zoom += (targetZoom - zoom) * (1 - Math.pow(0.001, dt));
+
+  const total      = now_panels();
+  const totalFloor = Math.floor(total);
+  const sinceOpen  = PANELS_PER_SEC * (t - PAGE_OPEN) / 1000;
+
+  // Register new panels in flash buffer
+  for (let i = prevTotalFloor; i < totalFloor; i++) flashBuf.push({ idx: i, birth: t });
+  while (flashBuf.length && t - flashBuf[0].birth > FLASH_MS) flashBuf.shift();
+  prevTotalFloor = totalFloor;
+
+  // ── Follow cam (tracks current plot center X, frontier row Y) ─────────────
+  if (followCam) {
+    const lerpCam = 1 - Math.pow(0.001, dt);
+    const frontierPlotIdx = Math.floor(totalFloor / PANELS_PER_PLOT);
+    const pw = plotWorld(frontierPlotIdx);
+    const fp = panelWorld(totalFloor);
+    camX += (pw.wx + PLOT_W / 2          - camX) * lerpCam;
+    camY += (fp.wy - H / (6 * zoom)      - camY) * lerpCam;
+    targetZoom = closeFitZoom();
+  }
+
+  // ── Clear ─────────────────────────────────────────────────────────────────
+  ctx.fillStyle = COL_BG;
+  ctx.fillRect(0, 0, W, H);
+
+  // ── Precompute frequently used values ─────────────────────────────────────
+  const panelPx = PW * zoom;  // panel width in screen pixels
+  const totalPlots = Math.floor(totalFloor / PANELS_PER_PLOT);
+  const totalParks = Math.floor(totalFloor / PANELS_PER_PARK);
+
+  // Visible world rectangle
+  const wx0 = (0 - W * 0.5) / zoom + camX;
+  const wx1 = (W - W * 0.5) / zoom + camX;
+  const wy0 = (0 - H * 0.5) / zoom + camY;
+  const wy1 = (H - H * 0.5) / zoom + camY;
+
+  // ── LOD: SOLID BLOCK (far out) ────────────────────────────────────────────
+  if (panelPx < LOD_BLOCK) {
+    elLodLabel.textContent = 'LOD: world';
+
+    // Completed park rows → one large filled rect
+    const fullParkRows   = Math.floor(totalParks / WORLD_PARKS_X);
+    const partialParkCol = totalParks % WORLD_PARKS_X;
+
+    if (fullParkRows > 0) {
+      const [x0, y0] = toScreen(0, 0);
+      const [x1, y1] = toScreen(WORLD_PARKS_X * PARK_CELL_W, fullParkRows * PARK_CELL_H);
+      ctx.fillStyle = COL_PANEL;
+      ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
+    }
+    // Partial park row
+    if (partialParkCol > 0) {
+      const [x0, y0] = toScreen(0,                           fullParkRows * PARK_CELL_H);
+      const [x1, y1] = toScreen(partialParkCol * PARK_CELL_W, (fullParkRows + 1) * PARK_CELL_H);
+      ctx.fillStyle = COL_PANEL;
+      ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
+    }
+    // Partial last park (plot rows within it)
+    if (totalFloor % PANELS_PER_PARK > 0) {
+      const { wx: bx, wy: by } = parkWorld(totalParks);
+      const panelsInPark  = totalFloor % PANELS_PER_PARK;
+      const fullPlotRows  = Math.floor(Math.floor(panelsInPark / PANELS_PER_PLOT) / PARK_PLOTS_X);
+      if (fullPlotRows > 0) {
+        const [x0, y0] = toScreen(bx, by);
+        const [x1, y1] = toScreen(bx + PARK_W, by + fullPlotRows * PLOT_CELL_H);
+        ctx.fillStyle = COL_PANEL;
+        ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
+      }
+    }
+
+  // ── LOD: PARK RECTANGLES ──────────────────────────────────────────────────
+  } else if (panelPx < LOD_PARK) {
+    elLodLabel.textContent = 'LOD: parks';
+
+    const pcMin = Math.max(0, Math.floor(wx0 / PARK_CELL_W));
+    const pcMax = Math.min(WORLD_PARKS_X - 1, Math.ceil(wx1 / PARK_CELL_W));
+    const prMin = Math.max(0, Math.floor(wy0 / PARK_CELL_H));
+    const prMax = Math.min(WORLD_PARKS_Y - 1, Math.ceil(wy1 / PARK_CELL_H));
+
+    const sw = PARK_W * zoom;
+    const sh = PARK_H * zoom;
+
+    for (let pr = prMin; pr <= prMax; pr++) {
+      for (let pc = pcMin; pc <= pcMax; pc++) {
+        const parkIdx = pr * WORLD_PARKS_X + pc;
+        if (parkIdx > totalParks) continue;
+
+        const [sx, sy] = toScreen(pc * PARK_CELL_W, pr * PARK_CELL_H);
+
+        if (parkIdx < totalParks) {
+          // Fully installed — slight shade variation for visual texture
+          const v = ((parkIdx * 37) & 0xff) / 255;
+          ctx.fillStyle = `rgb(${27 + Math.round(v*8)},${52 + Math.round(v*12)},${84 + Math.round(v*14)})`;
+          ctx.fillRect(sx, sy, sw, sh);
+        } else {
+          // Frontier park — show fill level with a progress strip
+          ctx.fillStyle = '#1e3a5c';
+          const fillFrac = (totalFloor % PANELS_PER_PARK) / PANELS_PER_PARK;
+          ctx.fillRect(sx, sy, sw, sh * fillFrac);
+          // Glowing frontier edge
+          const edgeH = Math.max(2, sh * 0.008);
+          ctx.fillStyle = 'rgba(245,158,11,0.5)';
+          ctx.fillRect(sx, sy + sh * fillFrac - edgeH * 0.5, sw, edgeH);
+        }
+      }
+    }
+
+  // ── LOD: PLOT RECTANGLES ──────────────────────────────────────────────────
+  } else if (panelPx < LOD_PLOT) {
+    elLodLabel.textContent = 'LOD: plots';
+
+    const pcMin = Math.max(0, Math.floor(wx0 / PARK_CELL_W));
+    const pcMax = Math.min(WORLD_PARKS_X - 1, Math.ceil(wx1 / PARK_CELL_W));
+    const prMin = Math.max(0, Math.floor(wy0 / PARK_CELL_H));
+    const prMax = Math.min(WORLD_PARKS_Y - 1, Math.ceil(wy1 / PARK_CELL_H));
+
+    const psw = PLOT_W * zoom;
+    const psh = PLOT_H * zoom;
+
+    for (let pr = prMin; pr <= prMax; pr++) {
+      for (let pc = pcMin; pc <= pcMax; pc++) {
+        const parkIdx = pr * WORLD_PARKS_X + pc;
+        if (parkIdx > totalParks) continue;
+
+        const { wx: bx, wy: by } = parkWorld(parkIdx);
+        const parkPlotsBase = parkIdx * PLOTS_PER_PARK;
+
+        const plcMin = Math.max(0, Math.floor((wx0 - bx) / PLOT_CELL_W));
+        const plcMax = Math.min(PARK_PLOTS_X - 1, Math.ceil((wx1 - bx) / PLOT_CELL_W));
+        const plrMin = Math.max(0, Math.floor((wy0 - by) / PLOT_CELL_H));
+        const plrMax = Math.min(PARK_PLOTS_Y - 1, Math.ceil((wy1 - by) / PLOT_CELL_H));
+
+        for (let plr = plrMin; plr <= plrMax; plr++) {
+          for (let plc = plcMin; plc <= plcMax; plc++) {
+            const plotIdx = parkPlotsBase + plr * PARK_PLOTS_X + plc;
+            if (plotIdx > totalPlots) continue;
+
+            const [sx, sy] = toScreen(bx + plc * PLOT_CELL_W, by + plr * PLOT_CELL_H);
+
+            if (plotIdx < totalPlots) {
+              // Vary slightly within each park for texture
+              const v = ((plotIdx * 53) & 0xff) / 255;
+              ctx.fillStyle = `rgb(${26 + Math.round(v*10)},${50 + Math.round(v*14)},${82 + Math.round(v*16)})`;
+              ctx.fillRect(sx, sy, psw, psh);
+            } else {
+              // Frontier plot — show row-by-row fill
+              const panelsInPlot = totalFloor % PANELS_PER_PLOT;
+              const fillRows     = Math.floor(panelsInPlot / PLOT_COLS);
+              if (fillRows > 0) {
+                ctx.fillStyle = COL_PANEL;
+                ctx.fillRect(sx, sy, psw, fillRows * CH * zoom);
+              }
+              // Partial last row
+              const partialCols = panelsInPlot % PLOT_COLS;
+              if (partialCols > 0) {
+                ctx.fillStyle = COL_PANEL;
+                ctx.fillRect(sx, sy + fillRows * CH * zoom, partialCols * CW * zoom, CH * zoom);
+              }
+              // Frontier glow
+              ctx.fillStyle = 'rgba(245,158,11,0.35)';
+              const gy = sy + panelsInPlot / PANELS_PER_PLOT * psh;
+              ctx.fillRect(sx, gy - 1, psw, 3);
+            }
+          }
+        }
+      }
+    }
+
+  // ── LOD: INDIVIDUAL PANELS ────────────────────────────────────────────────
+  } else {
+    elLodLabel.textContent = 'LOD: panels';
+
+    const spw = PW * zoom;
+    const sph = PH * zoom;
+
+    // Build flash map indexed by panel idx
+    const flashMap = new Map();
+    for (const f of flashBuf) flashMap.set(f.idx, (t - f.birth) / FLASH_MS);
+
+    // Iterate visible parks
+    const pcMin = Math.max(0, Math.floor(wx0 / PARK_CELL_W));
+    const pcMax = Math.min(WORLD_PARKS_X - 1, Math.ceil(wx1 / PARK_CELL_W));
+    const prMin = Math.max(0, Math.floor(wy0 / PARK_CELL_H));
+    const prMax = Math.min(WORLD_PARKS_Y - 1, Math.ceil(wy1 / PARK_CELL_H));
+
+    for (let pr = prMin; pr <= prMax; pr++) {
+      for (let pc = pcMin; pc <= pcMax; pc++) {
+        const parkIdx = pr * WORLD_PARKS_X + pc;
+        if (parkIdx > totalParks) continue;
+
+        const { wx: bx, wy: by } = parkWorld(parkIdx);
+        const parkPlotsBase = parkIdx * PLOTS_PER_PARK;
+
+        // Visible plots within this park
+        const plcMin = Math.max(0, Math.floor((wx0 - bx) / PLOT_CELL_W));
+        const plcMax = Math.min(PARK_PLOTS_X - 1, Math.ceil((wx1 - bx) / PLOT_CELL_W));
+        const plrMin = Math.max(0, Math.floor((wy0 - by) / PLOT_CELL_H));
+        const plrMax = Math.min(PARK_PLOTS_Y - 1, Math.ceil((wy1 - by) / PLOT_CELL_H));
+
+        for (let plr = plrMin; plr <= plrMax; plr++) {
+          for (let plc = plcMin; plc <= plcMax; plc++) {
+            const plotIdx = parkPlotsBase + plr * PARK_PLOTS_X + plc;
+            if (plotIdx > totalPlots) continue;
+
+            const ox = bx + plc * PLOT_CELL_W;
+            const oy = by + plr * PLOT_CELL_H;
+            const plotPanelsBase = plotIdx * PANELS_PER_PLOT;
+            const isLastPlot = (plotIdx === totalPlots);
+
+            // Visible panels within this plot
+            const colMin = Math.max(0, Math.floor((wx0 - ox) / CW));
+            const colMax = Math.min(PLOT_COLS - 1, Math.ceil((wx1 - ox) / CW));
+            const rowMin = Math.max(0, Math.floor((wy0 - oy) / CH));
+            const rowMax = Math.min(PLOT_ROWS - 1, Math.ceil((wy1 - oy) / CH));
+
+            for (let row = rowMin; row <= rowMax; row++) {
+              for (let col = colMin; col <= colMax; col++) {
+                const idx = plotPanelsBase + row * PLOT_COLS + col;
+                if (idx >= totalFloor) continue;  // not yet installed
+
+                const [sx, sy] = toScreen(ox + col * CW, oy + row * CH);
+                const age = flashMap.get(idx);
+
+                if (age !== undefined) {
+                  // ── Flip animation: pivot on left edge ──────────────────
+                  const LAY_MS = 450;
+                  const p   = Math.min(1, (age * FLASH_MS) / LAY_MS);
+                  const phi = (1 - easeInOut(p)) * Math.PI * 0.5;
+                  const PF  = 0.7;
+
+                  const Ax = sx,                       Ay = sy;
+                  const Bx = sx + spw * Math.cos(phi), By = sy       + spw * Math.sin(phi) * PF;
+                  const Cx = Bx,                       Cy = sy + sph + spw * Math.sin(phi) * PF;
+                  const Dx = sx,                       Dy = sy + sph;
+
+                  const animPath = new Path2D();
+                  animPath.moveTo(Ax, Ay); animPath.lineTo(Bx, By);
+                  animPath.lineTo(Cx, Cy); animPath.lineTo(Dx, Dy);
+                  animPath.closePath();
+
+                  // Orange → panel blue during first 40% of animation
+                  const cp = Math.min(1, p * 2.5);
+                  ctx.fillStyle = `rgb(
+                    ${Math.round(249 + (30 - 249) * cp)},
+                    ${Math.round(115 + (58 - 115) * cp)},
+                    ${Math.round( 22 + (92 -  22) * cp)})`;
+                  ctx.fill(animPath);
+
+                  // Cell grid lines when zoomed in enough
+                  if (panelPx > 10) {
+                    const pFn = (u, v) => ({
+                      x: sx + spw * u * Math.cos(phi),
+                      y: sy + v * sph + spw * u * Math.sin(phi) * PF,
+                    });
+                    ctx.save();
+                    ctx.clip(animPath);
+                    ctx.strokeStyle = 'rgba(110,150,190,0.35)';
+                    ctx.lineWidth   = 0.8;
+                    for (let i = 1; i < 3; i++) {
+                      const P1 = pFn(i/3, 0), P2 = pFn(i/3, 1);
+                      ctx.beginPath(); ctx.moveTo(P1.x, P1.y); ctx.lineTo(P2.x, P2.y); ctx.stroke();
+                    }
+                    for (let i = 1; i < 5; i++) {
+                      const P1 = pFn(0, i/5), P2 = pFn(1, i/5);
+                      ctx.beginPath(); ctx.moveTo(P1.x, P1.y); ctx.lineTo(P2.x, P2.y); ctx.stroke();
+                    }
+                    ctx.restore();
+                  }
+
+                  // Leading-edge rim flash
+                  const edgeA = Math.pow(1 - p, 2);
+                  if (edgeA > 0.02) {
+                    ctx.strokeStyle = `rgba(255,210,80,${edgeA.toFixed(3)})`;
+                    ctx.lineWidth   = Math.max(1.5, zoom * 0.5);
+                    ctx.beginPath(); ctx.moveTo(Ax, Ay); ctx.lineTo(Bx, By); ctx.stroke();
+                  }
+
+                } else {
+                  // ── Settled panel ────────────────────────────────────────
+                  const g = ctx.createLinearGradient(sx, sy, sx, sy + sph);
+                  g.addColorStop(0,   '#253f62');
+                  g.addColorStop(0.4, COL_PANEL);
+                  g.addColorStop(1,   '#162b47');
+                  ctx.fillStyle = g;
+                  ctx.fillRect(sx, sy, spw, sph);
+
+                  if (panelPx > 5) {
+                    ctx.strokeStyle = 'rgba(160,185,210,0.35)';
+                    ctx.lineWidth = 0.5;
+                    ctx.strokeRect(sx + 0.25, sy + 0.25, spw - 0.5, sph - 0.5);
+                  }
+                  if (panelPx > 10) {
+                    ctx.strokeStyle = COL_EDGE;
+                    ctx.lineWidth   = 0.5;
+                    for (let ci = 1; ci < 3; ci++) {
+                      const lx = sx + ci * spw / 3;
+                      ctx.beginPath(); ctx.moveTo(lx, sy + 1); ctx.lineTo(lx, sy + sph - 1); ctx.stroke();
+                    }
+                    const ly = sy + sph * 0.5;
+                    ctx.beginPath(); ctx.moveTo(sx + 1, ly); ctx.lineTo(sx + spw - 1, ly); ctx.stroke();
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // ── Frontier glow (all LOD levels) ────────────────────────────────────────
+  {
+    const fp = panelWorld(totalFloor);
+    const [fx, fy] = toScreen(fp.wx + PW * 0.5, fp.wy + PH * 0.5);
+    const r = Math.max(40, Math.min(400, 120 / zoom + zoom * 20));
+    const grd = ctx.createRadialGradient(fx, fy, 0, fx, fy, r);
+    grd.addColorStop(0,   'rgba(245,158,11,0.22)');
+    grd.addColorStop(0.4, 'rgba(245,158,11,0.07)');
+    grd.addColorStop(1,   'rgba(245,158,11,0)');
+    ctx.fillStyle = grd;
+    ctx.fillRect(0, 0, W, H);
+  }
+
+  // ── HUD ───────────────────────────────────────────────────────────────────
+  elTotal.textContent = Math.floor(total).toLocaleString('en-US');
+  elSince.textContent = Math.floor(sinceOpen).toLocaleString('en-US');
+}
+
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
