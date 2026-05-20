@@ -38,6 +38,11 @@ canvas:active { cursor: grabbing; }
 #zoom-btns { position: fixed; bottom: 24px; left: 24px; display: flex; gap: 6px; }
 #zoom-btns button { width: 36px; height: 36px; background: rgba(30,58,92,0.75); color: #cbd5e1; border: none; border-radius: 6px; font-size: 20px; line-height: 1; cursor: pointer; }
 #zoom-btns button:hover { background: rgba(30,58,92,0.95); }
+@media (pointer: coarse) {
+  #zoom-btns { gap: 10px; }
+  #zoom-btns button { width: 48px; height: 48px; font-size: 24px; border-radius: 8px; }
+  #follow-btn { padding: 12px 20px; font-size: 15px; border-radius: 8px; }
+}
 
 #lod-label { position: fixed; bottom: 68px; left: 24px; font-size: 10px; color: #94a3b8; letter-spacing: 0.05em; pointer-events: none; }
 </style>
@@ -135,7 +140,9 @@ function closeFitZoom() { return (W * 0.92) / PLOT_W; }
 function worldFitZoom() { return Math.min((W * 0.92) / WORLD_W, (H * 0.92) / WORLD_H); }
 
 let camX = 0, camY = 0;
+let targetCamX = null, targetCamY = null;
 let zoom = 1, targetZoom = 1;
+let zoomLerpBase = 0.001;
 let followCam = true;
 
 function resize() {
@@ -191,20 +198,24 @@ window.addEventListener('wheel', e => {
   e.preventDefault();
   camX += e.deltaX / zoom;
   camY += e.deltaY / zoom;
+  targetCamX = null; targetCamY = null;
   stopFollow();
   showHint();
 }, { passive: false });
 
 function adjustZoom(factor) {
   targetZoom = Math.max(1e-7, Math.min(20, targetZoom * factor));
+  zoomLerpBase = 0.001;
+  targetCamX = null; targetCamY = null;
   stopFollow();
   showHint();
 }
 
 function zoomAll() {
   targetZoom = worldFitZoom();
-  camX = WORLD_W / 2;
-  camY = WORLD_H / 2;
+  zoomLerpBase = 0.01;
+  targetCamX = WORLD_W / 2;
+  targetCamY = WORLD_H / 2;
   stopFollow();
 }
 
@@ -216,6 +227,7 @@ window.addEventListener('keydown', e => {
 let drag = null;
 canvas.addEventListener('mousedown', e => {
   drag = { sx: e.clientX, sy: e.clientY, cx: camX, cy: camY };
+  targetCamX = null; targetCamY = null;
   stopFollow();
 });
 window.addEventListener('mousemove', e => {
@@ -297,7 +309,19 @@ function frame(t) {
   lastT = t;
 
   // Smooth zoom
-  zoom += (targetZoom - zoom) * (1 - Math.pow(0.001, dt));
+  zoom += (targetZoom - zoom) * (1 - Math.pow(zoomLerpBase, dt));
+  if (Math.abs(targetZoom - zoom) / targetZoom < 0.001) zoomLerpBase = 0.001;
+
+  // Smooth camera (zoomAll path)
+  if (targetCamX !== null) {
+    const lerpCam = 1 - Math.pow(0.01, dt);
+    camX += (targetCamX - camX) * lerpCam;
+    camY += (targetCamY - camY) * lerpCam;
+    if (Math.abs(targetCamX - camX) + Math.abs(targetCamY - camY) < 10) {
+      camX = targetCamX; camY = targetCamY;
+      targetCamX = null; targetCamY = null;
+    }
+  }
 
   const total      = now_panels();
   const totalFloor = Math.floor(total);
@@ -310,7 +334,7 @@ function frame(t) {
 
   // ── Follow cam (tracks current plot center X, frontier row Y) ─────────────
   if (followCam) {
-    const lerpCam = 1 - Math.pow(0.001, dt);
+    const lerpCam = 1 - Math.pow(0.01, dt);
     const frontierPlotIdx = Math.floor(totalFloor / PANELS_PER_PLOT);
     const pw = plotWorld(frontierPlotIdx);
     const fp = panelWorld(totalFloor);
